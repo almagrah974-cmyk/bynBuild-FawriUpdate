@@ -1,0 +1,140 @@
+name: Build APK
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # The package name must never change, otherwise Android treats the update as a different app.
+  APP_ID: com.sas.pos.sas_pos
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: Version info
+        id: ver
+        run: |
+          V=$(grep -m1 '^version:' pubspec.yaml | sed 's/version: *//' | tr -d '\r ')
+          NAME="${V%%+*}"
+          CODE="${V##*+}"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match pubspec version v$NAME"
+            exit 1
+          fi
+
+      - name: Generate Android project
+        run: |
+          mkdir /tmp/keep && cp -r lib pubspec.yaml /tmp/keep/
+          flutter create --platforms=android --project-name sas_pos --org com.sas.pos .
+          rm -rf test lib && cp -r /tmp/keep/lib . && cp /tmp/keep/pubspec.yaml .
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n    <application android:usesCleartextTraffic="true"#' $M
+          sed -i 's#android:label="[^"]*"#android:label="فوري | Fawri"#' $M
+          # Custom native code (biometrics host activity + in-app updater channel)
+          MA=$(find android/app/src/main -name MainActivity.kt | head -1)
+          PKGLINE=$(grep -m1 '^package ' "$MA")
+          { echo "$PKGLINE"; echo; cat android_src/MainActivity.body.kt; } > "$MA"
+          [ -f android/app/src/main/res/values/styles.xml ] && sed -i 's#parent="@android:style/Theme.Light.NoTitleBar"#parent="Theme.AppCompat.Light.NoActionBar"#' android/app/src/main/res/values/styles.xml || true
+          [ -f android/app/src/main/res/values-night/styles.xml ] && sed -i 's#parent="@android:style/Theme.Black.NoTitleBar"#parent="Theme.AppCompat.NoActionBar"#' android/app/src/main/res/values-night/styles.xml || true
+          printf '%s\n' '-dontwarn com.google.errorprone.annotations.**' '-dontwarn javax.annotation.**' '-dontwarn javax.annotation.concurrent.**' > android/app/proguard-rules.pro
+          cp -r android_res/. android/app/src/main/res/
+
+      - name: Fixed signing key (GitHub Secrets)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KS_B64" | base64 -d > android/app/fawri-release.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=fawri-release.jks\n' "$KS_PASS" "$KEY_PASS" "$KEY_ALIAS" > android/key.properties
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            echo "::warning::Signing secrets are not set. This build uses a temporary debug key and CANNOT be installed over another build."
+          fi
+
+      - name: Refuse to publish an unsigned release
+        if: github.ref_type == 'tag' && env.SIGNED != 'true'
+        run: |
+          echo "::error::Cannot publish a release without the fixed signing key. Add the 4 ANDROID_* secrets first (see UPDATES.md)."
+          exit 1
+
+      - name: Patch Gradle (package check, signing, R8)
+        run: |
+          if [ "$SIGNED" = "true" ]; then
+            python3 tools/patch_gradle.py --app-id "$APP_ID" --sign
+          else
+            python3 tools/patch_gradle.py --app-id "$APP_ID"
+          fi
+
+      - name: Build APK
+        run: >
+          flutter build apk --release --no-shrink
+          --build-name=${{ steps.ver.outputs.name }}
+          --build-number=${{ steps.ver.outputs.code }}
+          --dart-define=UPDATE_URL=https://github.com/${{ github.repository }}/releases/latest/download/version.json
+
+      - name: Verify APK (package name and signature)
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "$APK" | tee cert.txt
+          "$BT/aapt" dump badging "$APK" 2>/dev/null | head -1 | tee badge.txt || true
+          if [ -s badge.txt ] && ! grep -q "package: name='$APP_ID'" badge.txt; then
+            echo "::error::Package name in the APK is not $APP_ID"; exit 1
+          fi
+          if [ "$SIGNED" = "true" ] && grep -qi "Android Debug" cert.txt; then
+            echo "::error::APK is signed with a debug key although secrets are set"; exit 1
+          fi
+          FP=$(grep -m1 "certificate SHA-256 digest" cert.txt | sed 's/.*: //')
+          echo "Signing certificate SHA-256: $FP"
+          { echo "### APK signing certificate (SHA-256)"; echo; echo "\`$FP\`"; echo; echo "Signed with fixed key: $SIGNED"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage APK
+        run: |
+          mkdir -p out
+          cp build/app/outputs/flutter-apk/app-release.apk "out/Fawri-${{ steps.ver.outputs.name }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fawri-apk
+          path: out/*.apk
+
+      - name: Publish GitHub Release (tags only)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NAME="${{ steps.ver.outputs.name }}"
+          APKF="Fawri-$NAME.apk"
+          SHA=$(sha256sum "out/$APKF" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "out/$APKF")
+          python3 tools/make_manifest.py --name "$NAME" --code "${{ steps.ver.outputs.code }}" --apk "$APKF" \
+            --repo "${{ github.repository }}" --tag "$GITHUB_REF_NAME" --sha "$SHA" --size "$SIZE" \
+            --package "$APP_ID" --release update/release.json --notes-out out/notes.md > out/version.json
+          cat out/version.json
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "out/$APKF" out/version.json --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "out/$APKF" out/version.json --title "Fawri $NAME" --notes-file out/notes.md
+          fi
